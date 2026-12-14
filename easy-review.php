@@ -62,6 +62,7 @@ wp_enqueue_style(
         'easyReviewData',
         [
             'ajax_url' => admin_url('admin-ajax.php'),
+            'nonce' => wp_create_nonce('easy_review'),
             'storage_key' => $storage_key,
             'saved_annotations' => is_array($annotations) ? $annotations : [],
             'department_colors' => $department_colors,
@@ -79,17 +80,75 @@ wp_enqueue_style(
 add_action('wp_enqueue_scripts', 'easy_review_scripts');
 
 
+/**
+ * Security checks shared by the save, update and delete requests.
+ * Stops with a JSON error unless the nonce is valid, the user may edit
+ * posts, and the storage key is one this plugin creates.
+ *
+ * @return string The validated storage key.
+ */
+function easy_review_verify_request() {
+    if (!check_ajax_referer('easy_review', 'nonce', false)) {
+        wp_send_json_error('Your session expired. Reload the page and try again.', 403);
+    }
+
+    if (!current_user_can('edit_posts')) {
+        wp_send_json_error('You do not have permission to change annotations.', 403);
+    }
+
+    $storage_key = isset($_POST['storage_key'])
+        ? sanitize_text_field(wp_unslash($_POST['storage_key']))
+        : '';
+
+    // Only keys built in easy_review_scripts(), so this can't overwrite other site options.
+    if (!preg_match('/^(page|archive|category|tag|global)_annotations_[A-Za-z0-9_-]+$/', $storage_key)) {
+        wp_send_json_error('Invalid storage key', 400);
+    }
+
+    return $storage_key;
+}
+
 add_action('wp_ajax_save_annotation', 'easy_review_save_annotation');
 
 function easy_review_save_annotation() {
-    $storage_key = isset($_POST['storage_key'])
-        ? sanitize_text_field($_POST['storage_key'])
-        : '';
+    $storage_key = easy_review_verify_request();
 
-    if (!$storage_key) {
-        wp_send_json_error('Missing storage key');
+    $annotation = easy_review_annotation_from_request();
+
+    // Create a Wrike task if this department is set up for it.
+    // A Wrike failure is reported back but doesn't stop the annotation saving.
+    $page_url = isset($_POST['page_url']) ? esc_url_raw(wp_unslash($_POST['page_url'])) : '';
+    $wrike_task = er_wrike_create_task_for_annotation($annotation, $page_url);
+    $wrike_error = '';
+
+    if (is_wp_error($wrike_task)) {
+        $wrike_error = $wrike_task->get_error_message();
+        error_log('Easy Review: Wrike task not created: ' . $wrike_error);
+    } elseif (is_array($wrike_task)) {
+        $annotation = easy_review_store_wrike_task($annotation, $wrike_task);
     }
 
+    $annotations = get_option($storage_key, []);
+
+    if (!is_array($annotations)) {
+        $annotations = [];
+    }
+
+    $annotations[] = $annotation;
+
+    update_option($storage_key, $annotations);
+
+    wp_send_json_success([
+        'annotation' => $annotation,
+        'wrike_error' => $wrike_error,
+    ]);
+}
+
+/**
+ * Read and sanitize the annotation JSON posted by the browser.
+ * Sends a JSON error and stops if it's missing or invalid.
+ */
+function easy_review_annotation_from_request() {
     $annotation = isset($_POST['annotation'])
         ? json_decode(stripslashes($_POST['annotation']), true)
         : null;
@@ -98,7 +157,7 @@ function easy_review_save_annotation() {
         wp_send_json_error('Invalid annotation');
     }
 
-    $annotation = [
+    return [
         'id'   => isset($annotation['id']) ? sanitize_text_field($annotation['id']) : uniqid('er_', true),
         'text' => isset($annotation['text']) ? sanitize_text_field($annotation['text']) : '',
         'department' => isset($annotation['department']) ? sanitize_text_field($annotation['department']) : '',
@@ -113,28 +172,108 @@ function easy_review_save_annotation() {
         'dateCreated' => isset($annotation['dateCreated']) ? sanitize_text_field($annotation['dateCreated']) : '',
         'resolution' => isset($annotation['resolution']) ? sanitize_text_field($annotation['resolution']) : '',
     ];
+}
+
+/**
+ * Copy the Wrike task's id, link and assignee onto the annotation.
+ * The assignee comes from Wrike's response, so it reflects what Wrike actually has.
+ */
+function easy_review_store_wrike_task(array $annotation, array $wrike_task) {
+    $annotation['wrikeTaskId'] = sanitize_text_field($wrike_task['id'] ?? '');
+    $annotation['wrikeTaskUrl'] = esc_url_raw($wrike_task['permalink'] ?? '');
+
+    // Prefer the department's assignee, in case others were added to the task in Wrike.
+    $responsibles = $wrike_task['responsibleIds'] ?? [];
+    $target = er_wrike_target_for_department($annotation['department']);
+
+    if ($target !== null && in_array($target['assignee_id'], $responsibles, true)) {
+        $annotation['wrikeAssigneeId'] = $target['assignee_id'];
+    } elseif (!empty($responsibles[0])) {
+        $annotation['wrikeAssigneeId'] = sanitize_text_field($responsibles[0]);
+    }
+
+    return $annotation;
+}
+
+add_action('wp_ajax_update_annotation', 'easy_review_update_annotation');
+
+/**
+ * Replace an existing annotation (same id) and update its Wrike task,
+ * so editing doesn't create a second task.
+ */
+function easy_review_update_annotation() {
+    $storage_key = easy_review_verify_request();
+
+    $annotation = easy_review_annotation_from_request();
 
     $annotations = get_option($storage_key, []);
-
     if (!is_array($annotations)) {
         $annotations = [];
     }
 
-    $annotations[] = $annotation;
+    $index = null;
+    foreach ($annotations as $i => $stored) {
+        if (($stored['id'] ?? '') === $annotation['id']) {
+            $index = $i;
+            break;
+        }
+    }
 
+    if ($index === null) {
+        wp_send_json_error('Annotation not found');
+    }
+
+    // The edit form doesn't send the Wrike fields, so carry them over from the stored copy.
+    $stored = $annotations[$index];
+    $annotation['wrikeTaskId'] = $stored['wrikeTaskId'] ?? '';
+    $annotation['wrikeTaskUrl'] = $stored['wrikeTaskUrl'] ?? '';
+    $annotation['wrikeAssigneeId'] = $stored['wrikeAssigneeId'] ?? '';
+
+    // Annotations saved before assignees were stored: assume the task is with
+    // the current assignee of the annotation's previous department.
+    if ($annotation['wrikeTaskId'] !== '' && $annotation['wrikeAssigneeId'] === '') {
+        $previous_target = er_wrike_target_for_department($stored['department'] ?? '');
+        $annotation['wrikeAssigneeId'] = $previous_target['assignee_id'] ?? '';
+    }
+
+    $page_url = isset($_POST['page_url']) ? esc_url_raw(wp_unslash($_POST['page_url'])) : '';
+    $wrike_error = '';
+
+    if ($annotation['wrikeTaskId'] !== '') {
+        $wrike_task = er_wrike_update_task_for_annotation($annotation, $page_url);
+    } else {
+        // No task yet, e.g. the department was changed to one that creates tasks.
+        $wrike_task = er_wrike_create_task_for_annotation($annotation, $page_url);
+    }
+
+    if (is_wp_error($wrike_task)) {
+        $wrike_error = $wrike_task->get_error_message();
+        error_log('Easy Review: Wrike task not updated: ' . $wrike_error);
+    } elseif (is_array($wrike_task)) {
+        $annotation = easy_review_store_wrike_task($annotation, $wrike_task);
+    }
+
+    $annotations[$index] = $annotation;
     update_option($storage_key, $annotations);
 
-    wp_send_json_success($annotation);
+    wp_send_json_success([
+        'annotation' => $annotation,
+        'wrike_error' => $wrike_error,
+    ]);
 }
 
 add_action('wp_ajax_delete_annotation', 'easy_review_delete_annotation');
 
 function easy_review_delete_annotation() {
+    $storage_key = easy_review_verify_request();
 
-    $storage_key = isset($_POST['storage_key'])
-        ? sanitize_text_field($_POST['storage_key'])
+    $annotation_id = isset($_POST['annotation_id'])
+        ? sanitize_text_field(wp_unslash($_POST['annotation_id']))
         : '';
-    $annotation_id = sanitize_text_field($_POST['annotation_id']);
+
+    if ($annotation_id === '') {
+        wp_send_json_error('Missing annotation id');
+    }
 
     $annotations = get_option($storage_key, []);
 
@@ -142,13 +281,28 @@ function easy_review_delete_annotation() {
         $annotations = [];
     }
 
+    // Complete the Wrike task of each annotation being removed.
+    // A Wrike failure is reported back but doesn't stop the delete.
+    $wrike_error = '';
+    foreach ($annotations as $annotation) {
+        if (($annotation['id'] ?? '') === $annotation_id && !empty($annotation['wrikeTaskId'])) {
+            $result = er_wrike_complete_task($annotation['wrikeTaskId']);
+            if (is_wp_error($result)) {
+                $wrike_error = $result->get_error_message();
+                error_log('Easy Review: Wrike task not completed: ' . $wrike_error);
+            }
+        }
+    }
+
     $annotations = array_filter($annotations, function($annotation) use ($annotation_id) {
-        return $annotation['id'] !== $annotation_id;
+        return ($annotation['id'] ?? '') !== $annotation_id;
     });
 
     update_option($storage_key, array_values($annotations));
 
-    wp_send_json_success();
+    wp_send_json_success([
+        'wrike_error' => $wrike_error,
+    ]);
 }
 
 // Create plugin settings page
@@ -382,3 +536,5 @@ function ez_review_admin_toggle($wp_admin_bar) {
         ]
     ]);
 }
+
+require_once plugin_dir_path(__FILE__) . 'wrike-task.php';

@@ -261,3 +261,58 @@
     color: #000;
     opacity: .4;
 }
+/* Error and warning notices */
+.er_notice_container {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 2147483647;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: min(400px, calc(100vw - 32px));
+    font-family: sans-serif;
+}
+
+.er_notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 12px 14px;
+    border-left: 4px solid;
+    border-radius: 4px;
+    background: #fff;
+    color: #1d2327;
+    font-size: 14px;
+    line-height: 1.4;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .2);
+}
+
+.er_notice_error {
+    border-color: #d63638;
+}
+
+.er_notice_warning {
+    border-color: #dba617;
+}
+
+.er_notice span {
+    flex: 1;
+}
+
+.er_notice_close {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: #50575e;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+/* URLs in annotation text */
+.er_annotation_text_link {
+    color: #2271b1;
+    text-decoration: underline;
+    word-break: break-all;
+}

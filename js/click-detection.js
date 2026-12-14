@@ -350,7 +350,7 @@ document.addEventListener("DOMContentLoaded", () => {
             });
 
             const annotationText = document.createElement("p");
-            annotationText.textContent = data.text;
+            renderTextWithLinks(annotationText, data.text);
             annotation.appendChild(annotationText);
 
             getAnnotationLayer().appendChild(annotation);
@@ -488,13 +488,16 @@ document.addEventListener("DOMContentLoaded", () => {
                         ${listNumber}
                     </div>
                     <div class="er_annotation_list_item_text">
-                        <p class="er_annotation_list_item_review">${data.text}</p>
+                        <p class="er_annotation_list_item_review"></p>
                         <p class="er_annotation_list_item_date">${data.dateCreated}</p>
                         <p class="er_annotation_list_item_date">${data.resolution}</p>
                     </div>
                     <img class="er_annotation_list_item_close" src="${easyReviewData.trash_svg}" alt="close icon">
                 </a>
             `;
+
+            // Filled in with DOM nodes, not innerHTML, so note text can't inject HTML.
+            renderTextWithLinks(listAnnotation.querySelector(".er_annotation_list_item_review"), data.text);
 
             listAnnotationsIDs.push(data.id);
 
@@ -563,7 +566,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 e.preventDefault();
 
                 const updatedAnnotation = {
-                    id: crypto.randomUUID(),
+                    // Keep the same id so the server updates the existing Wrike task.
+                    id: oldAnnotation.id,
                     text: form.review.value,
                     department: form.department.value,
                     selector: oldAnnotation.selector,
@@ -590,8 +594,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 renderAnnotationAnchor(updatedAnnotation);
                 renderAnnotation(updatedAnnotation);
 
-                await deleteAnnotation(oldAnnotation.id);
-                await saveAnnotation(updatedAnnotation);
+                await updateAnnotation(updatedAnnotation);
 
                 buildAnnotationList();
             });
@@ -609,34 +612,150 @@ document.addEventListener("DOMContentLoaded", () => {
             return wrapper;
         }
 
-        async function saveAnnotation(annotation) {
+        /**
+         * Show note text in an element, turning http(s) URLs into links.
+         * Builds DOM nodes rather than HTML, so the text can't inject markup.
+         */
+        function renderTextWithLinks(element, text) {
+            element.textContent = "";
+            text = text || "";
 
-            await fetch(easyReviewData.ajax_url, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/x-www-form-urlencoded"
-                },
-                body: new URLSearchParams({
-                    action: "save_annotation",
-                    storage_key: easyReviewData.storage_key,
-                    annotation: JSON.stringify(annotation)
-                })
+            const urlPattern = /https?:\/\/[^\s<>"']+/g;
+            let lastIndex = 0;
+
+            for (const match of text.matchAll(urlPattern)) {
+                let url = match[0];
+
+                // Leave trailing punctuation outside the link ("see https://site.com/page.").
+                // Keep a closing ")" if the URL has an opening one, e.g. Wikipedia links.
+                url = url.replace(/[.,;:!?'\]]+$/, "");
+                if (url.endsWith(")") && !url.includes("(")) {
+                    url = url.replace(/\)+$/, "");
+                }
+
+                element.append(text.slice(lastIndex, match.index));
+
+                const link = document.createElement("a");
+                link.href = url;
+                link.textContent = url;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                link.className = "er_annotation_text_link";
+                // Keep the annotation and list click handlers from cancelling the link.
+                link.addEventListener("click", (e) => e.stopPropagation());
+                element.append(link);
+
+                lastIndex = match.index + url.length;
+            }
+
+            element.append(text.slice(lastIndex));
+        }
+
+        async function saveAnnotation(annotation) {
+            await sendAnnotationRequest("save_annotation", "Annotation not saved", {
+                page_url: window.location.href,
+                annotation: JSON.stringify(annotation)
+            });
+        }
+
+        async function updateAnnotation(annotation) {
+            await sendAnnotationRequest("update_annotation", "Edit not saved", {
+                page_url: window.location.href,
+                annotation: JSON.stringify(annotation)
             });
         }
 
         async function deleteAnnotation(id) {
-
-            await fetch(easyReviewData.ajax_url, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/x-www-form-urlencoded"
-                },
-                body: new URLSearchParams({
-                    action: "delete_annotation",
-                    storage_key: easyReviewData.storage_key,
-                    annotation_id: id
-                })
+            await sendAnnotationRequest("delete_annotation", "Annotation not deleted", {
+                annotation_id: id
             });
+        }
+
+        /**
+         * POST to admin-ajax and show a notice if the request fails,
+         * or if it worked but the Wrike part didn't.
+         * Returns the response data on success, otherwise null.
+         */
+        async function sendAnnotationRequest(action, failureLabel, params) {
+            let json = null;
+
+            try {
+                const response = await fetch(easyReviewData.ajax_url, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    body: new URLSearchParams({
+                        action,
+                        nonce: easyReviewData.nonce,
+                        storage_key: easyReviewData.storage_key,
+                        ...params
+                    })
+                });
+
+                // WordPress answers "0" (not JSON) when the user isn't logged in.
+                json = await response.json().catch(() => null);
+
+                if (!json) {
+                    showNotice(`${failureLabel}. You may be logged out. Reload the page and try again.`, "error");
+                    return null;
+                }
+            } catch (error) {
+                showNotice(`${failureLabel}. Check your connection and try again.`, "error");
+                return null;
+            }
+
+            if (!json.success) {
+                const reason = typeof json.data === "string" ? json.data : "Unknown error.";
+                showNotice(`${failureLabel}: ${reason}`, "error");
+                return null;
+            }
+
+            if (json.data && json.data.wrike_error) {
+                showNotice(`Saved, but Wrike wasn't updated: ${json.data.wrike_error}`, "warning");
+            }
+
+            return json.data;
+        }
+
+        function showNotice(message, type) {
+            let container = document.querySelector(".er_notice_container");
+
+            if (!container) {
+                container = document.createElement("div");
+                container.className = "er_notice_container";
+                container.setAttribute("role", "status");
+                document.body.appendChild(container);
+            }
+
+            const notice = document.createElement("div");
+            notice.className = `er_notice er_notice_${type}`;
+
+            const text = document.createElement("span");
+            text.textContent = message;
+            notice.appendChild(text);
+
+            const close = document.createElement("button");
+            close.type = "button";
+            close.className = "er_notice_close";
+            close.setAttribute("aria-label", "Dismiss");
+            close.textContent = "×";
+            close.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                notice.remove();
+            });
+            notice.appendChild(close);
+
+            // Stop clicks on the notice from starting a new annotation.
+            notice.addEventListener("click", (e) => e.stopPropagation());
+
+            container.appendChild(notice);
+
+            // Errors stay until dismissed; warnings fade after 10 seconds.
+            if (type !== "error") {
+                setTimeout(() => notice.remove(), 10000);
+            }
         }
 
         function getAnnotationVisualParent(target) {
