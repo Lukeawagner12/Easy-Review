@@ -41,6 +41,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let resizeTimeout;
 
+    // Menus open and carousels rotate without the page scrolling, so re-check
+    // regularly while review mode is on.
+    let visibilityInterval = null;
+
     window.addEventListener("resize", () => {
         if (!easyReviewOn) return;
 
@@ -51,7 +55,30 @@ document.addEventListener("DOMContentLoaded", () => {
         }, 100);
     });
 
+    // Whether each annotation's number tag is on screen (from the IntersectionObserver).
+    const tagInView = new Map();
+    // Whether each annotation's element is currently hidden (closed menu, off-screen slide...).
+    const targetHidden = new Map();
+
+    // Departments picked in the list's filter. Empty means show all.
+    const departmentFilter = new Set();
+
+    function isDepartmentShown(department) {
+        return departmentFilter.size === 0 || departmentFilter.has(department);
+    }
+
+    /** Make sure a department isn't filtered out, e.g. after adding an annotation to it. */
+    function showDepartment(department) {
+        if (!isDepartmentShown(department)) departmentFilter.add(department);
+    }
+
     function syncAnnotations() {
+        if (!easyReviewOn) return;
+
+        // Cards whose elements are hidden sit on the nearest visible parent;
+        // this tracks how far down to stack the next card on the same parent.
+        const stacks = new Map();
+
         annotations.forEach(data => {
             if (editingAnnotationIds.has(data.id)) return;
 
@@ -65,7 +92,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 return;
             }
 
-            positionAnnotation(annotation, data);
+            positionAnnotation(annotation, data, stacks);
         });
     }
 
@@ -102,7 +129,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
             setTimeout(syncAnnotations, 300);
             setTimeout(syncAnnotations, 1000);
+
+            clearInterval(visibilityInterval);
+            visibilityInterval = setInterval(syncAnnotations, 750);
         } else {
+            clearInterval(visibilityInterval);
             annotationList.style.display = "none";
             // ezReviewIndicator.style.display = "none";
             document.body.classList.toggle("easy-review-active", easyReviewOn);
@@ -205,6 +236,7 @@ document.addEventListener("DOMContentLoaded", () => {
                         <option value="development" ${currentReview === "development" ? "selected" : ""}>Development</option>
                         <option value="general" ${currentReview === "general" ? "selected" : ""}>General</option>
                     </select>
+                    ${effortFieldHtml("")}
                     <button type="submit">Add</button>
                 </form>
             `;
@@ -215,14 +247,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 e.preventDefault();
 
+                const effortMinutes = readEffortField(form);
+                if (effortMinutes === null) return;
+
                 const rect = event.target.getBoundingClientRect();
 
                 const annotation = {
                     id: crypto.randomUUID(),
                     text: form.review.value,
                     department: form.department.value,
+                    effortMinutes,
                     selector: getElementSelector(event.target),
                     fallbackSelector: getElementSelector(getAnnotationVisualParent(event.target)),
+                    location: describeElementLocation(event.target),
                     offsetXPercent: (event.clientX - rect.left) / rect.width,
                     offsetYPercent: (event.clientY - rect.top) / rect.height,
                     pageX: event.pageX,
@@ -233,7 +270,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 annotations.push(annotation);
 
-                addAnnotationToList(annotation, annotations.length);
+                showDepartment(annotation.department);
+                buildAnnotationList();
 
                 renderAnnotationAnchor(annotation);
 
@@ -290,24 +328,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
             const elementAnnotationNumberTag = document.createElement("div");
             elementAnnotationNumberTag.classList.add("er_annotation_number_tag");
+            elementAnnotationNumberTag.dataset.annotationId = data.id;
             elementAnnotationNumberTag.style.backgroundColor = departmentColors[data.department];
             elementAnnotationNumberTag.textContent = annotationListNumber;
-            const tagParent = target.matches("img, svg, picture")
-                ? target.parentElement
-                : target;
-
-            tagParent.appendChild(elementAnnotationNumberTag);
+            // The tag lives in the top-level annotation layer, not inside the element,
+            // so no stacking context or overflow:hidden on the page can cover or clip it.
+            // positionAnnotation() places it over the element's top-left corner.
+            getAnnotationLayer().appendChild(elementAnnotationNumberTag);
 
             // Listen for when annotation tag number is visible and then show annotation
+            // positionAnnotation() uses this to show or hide the card.
             const observer = new IntersectionObserver((entries) => {
                 entries.forEach(entry => {
-                    if (entry.isIntersecting) {
-                        document.getElementById(data.id).style.display = "block";
-                        syncAnnotations();
-                    } else {
-                        document.getElementById(data.id).style.display = "none";
-                        syncAnnotations();
-                    }
+                    tagInView.set(data.id, entry.isIntersecting);
+                    syncAnnotations();
                 });
             }, {
                 threshold: 0.1
@@ -336,7 +370,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     <div class="er_annotation_divider"></div>
                     <div class="er_annotation_minimize"><img src="${easyReviewData.minimize_svg}" alt="minimize icon" class="er_annotation_minimize_icon"></div>
                     <div class="er_annotation_divider"></div>
-                    <div class="er_annotation_close"><img src="${easyReviewData.trash_svg}" alt="close icon" class="er_annotation_close_icon"></div>
+                    <div class="er_annotation_complete" title="Mark complete"><img src="${easyReviewData.check_svg}" alt="complete icon" class="er_annotation_complete_icon"></div>
+                    <div class="er_annotation_divider"></div>
+                    <div class="er_annotation_close" title="Delete"><img src="${easyReviewData.trash_svg}" alt="delete icon" class="er_annotation_close_icon"></div>
                 </div>
             `;
 
@@ -348,6 +384,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 datePopup.classList.toggle("er_annotation_date_popup_active");
             });
+
+            // Shown only while the element is hidden (see .er_annotation_target_hidden).
+            const hiddenNote = document.createElement("div");
+            hiddenNote.className = "er_annotation_hidden_note";
+            const location = getAnnotationLocation(data);
+            hiddenNote.textContent = "Not visible right now" + (location ? ": " + location : "");
+            annotation.appendChild(hiddenNote);
 
             const annotationText = document.createElement("p");
             renderTextWithLinks(annotationText, data.text);
@@ -410,43 +453,80 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
             });
 
+            annotation.querySelector(".er_annotation_complete").addEventListener("click", async (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                await completeAnnotation(data);
+            });
+
             annotation.querySelector(".er_annotation_close").addEventListener("click", async (e) => {
                 e.preventDefault();
                 e.stopPropagation();
-
-                // Removes annotation form annotation array
-                annotations = annotations.filter(item => item.id !== data.id);
-                target.style.outline = "none";
-                target.querySelector(".er_annotation_number_tag")?.remove();
-                annotation.remove();
-                buildAnnotationList();
-
-                await deleteAnnotation(data.id);
+                await deleteAnnotation(data);
             });
         }
 
-        function positionAnnotation(annotation, data) {
+        function positionAnnotation(annotation, data, stacks = new Map()) {
             const target = getAnnotationTarget(data);
 
             if (!target) return;
 
-            const rect = target.getBoundingClientRect();
+            if (!isDepartmentShown(data.department)) {
+                annotation.style.display = "none";
+                setNumberTagVisible(data, false);
 
-            const x = data.offsetXPercent !== undefined
-                ? rect.width * data.offsetXPercent
-                : data.offsetX || 0;
+                // Leave the outline if a shown annotation is on the same element.
+                const sharedWithShown = annotations.some(other =>
+                    other !== data && isDepartmentShown(other.department) && getAnnotationTarget(other) === target
+                );
+                if (!sharedWithShown) target.style.outline = "none";
+                return;
+            }
 
-            const y = data.offsetYPercent !== undefined
-                ? rect.height * data.offsetYPercent
-                : data.offsetY || 0;
+            target.style.outline = `solid 1px ${departmentColors[data.department]}`;
 
-            // const annotationOffsetY = 12;
+            const hidden = getVisibleBox(target) === null;
+            setTargetHidden(annotation, data, hidden);
 
-            const left = window.scrollX + rect.left + x;
+            // Hidden elements have no tag; their card says where they are instead.
+            setNumberTagVisible(data, !hidden);
 
-            const top =
-                window.scrollY +
-                rect.bottom
+            let left;
+            let top;
+
+            if (!hidden) {
+                // Visible element: show the card only while its number tag is on screen.
+                annotation.style.display = tagInView.get(data.id) === false ? "none" : "block";
+
+                const rect = target.getBoundingClientRect();
+
+                // Number tag just above the element's top-left corner.
+                const tag = getNumberTag(data);
+                if (tag) {
+                    tag.style.left = (window.scrollX + rect.left - 1) + "px";
+                    tag.style.top = (window.scrollY + rect.top - tag.offsetHeight) + "px";
+                }
+
+                const x = data.offsetXPercent !== undefined
+                    ? rect.width * data.offsetXPercent
+                    : data.offsetX || 0;
+
+                left = window.scrollX + rect.left + x;
+                top = window.scrollY + rect.bottom;
+            } else {
+                // Hidden element: always show the card, on the nearest visible parent,
+                // stacked below any other cards already placed there.
+                const fallback = getVisibleAncestor(target);
+                if (!fallback) return;
+
+                annotation.style.display = "block";
+
+                const stackOffset = stacks.get(fallback.element) || 0;
+                stacks.set(fallback.element, stackOffset + annotation.offsetHeight + 6);
+
+                left = window.scrollX + fallback.box.left;
+                top = window.scrollY + fallback.box.bottom + stackOffset;
+            }
 
             if (Number.isNaN(left) || Number.isNaN(top)) {
                 return;
@@ -463,15 +543,140 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
         function buildAnnotationList() {
-            annotationListItems?.querySelectorAll(".er_annotation_list_item").forEach(item => {
+            renderDepartmentFilter();
+
+            annotationListItems?.querySelectorAll(".er_annotation_list_item, .er_annotation_list_empty").forEach(item => {
                 item.remove();
             });
 
             listAnnotationsIDs = [];
 
+            // Numbers stay the same as on the page, even when some are filtered out.
             annotations.forEach((data, index) => {
-                addAnnotationToList(data, index + 1);
+                if (isDepartmentShown(data.department)) {
+                    addAnnotationToList(data, index + 1);
+                }
             });
+
+            if (annotations.length > 0 && listAnnotationsIDs.length === 0) {
+                const empty = document.createElement("p");
+                empty.className = "er_annotation_list_empty";
+                empty.textContent = "No annotations in the selected departments. ";
+
+                const showAll = document.createElement("button");
+                showAll.type = "button";
+                showAll.textContent = "Show all";
+                showAll.addEventListener("click", (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDepartmentFilter(null);
+                });
+                empty.appendChild(showAll);
+
+                annotationListItems?.appendChild(empty);
+            }
+        }
+
+        /**
+         * Change the department filter: null shows all, otherwise toggles that
+         * department on or off. Updates the list and the page.
+         */
+        function setDepartmentFilter(department) {
+            if (department === null) {
+                departmentFilter.clear();
+            } else if (departmentFilter.has(department)) {
+                departmentFilter.delete(department);
+            } else {
+                departmentFilter.add(department);
+            }
+
+            buildAnnotationList();
+            syncAnnotations();
+        }
+
+        /** "All" plus one toggle per department, with counts, above the list. */
+        function renderDepartmentFilter() {
+            if (!annotationListItems) return;
+
+            let bar = annotationList.querySelector(".er_annotation_filter");
+
+            if (!bar) {
+                bar = document.createElement("div");
+                bar.className = "er_annotation_filter";
+                bar.setAttribute("role", "group");
+                bar.setAttribute("aria-label", "Filter by department");
+                annotationListItems.before(bar);
+
+                bar.addEventListener("click", (e) => {
+                    const chip = e.target.closest(".er_annotation_filter_chip");
+                    if (!chip) return;
+
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDepartmentFilter(chip.dataset.department || null);
+                });
+            }
+
+            const counts = {};
+            annotations.forEach(item => {
+                counts[item.department] = (counts[item.department] || 0) + 1;
+            });
+
+            bar.textContent = "";
+            bar.appendChild(createFilterChip("", "All", annotations.length, departmentFilter.size === 0));
+
+            Object.keys(departmentColors).forEach(department => {
+                const label = department.charAt(0).toUpperCase() + department.slice(1);
+                bar.appendChild(createFilterChip(department, label, counts[department] || 0, departmentFilter.has(department)));
+            });
+        }
+
+        function createFilterChip(department, label, count, active) {
+            const color = department ? departmentColors[department] : "#1d2327";
+
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "er_annotation_filter_chip";
+            chip.dataset.department = department;
+            chip.setAttribute("aria-pressed", active ? "true" : "false");
+            // Colors come from the plugin settings; the text color is picked to be readable on it.
+            chip.style.setProperty("--er-chip-color", color);
+            chip.style.setProperty("--er-chip-text", readableTextColor(color));
+
+            if (department) {
+                const dot = document.createElement("span");
+                dot.className = "er_annotation_filter_dot";
+                chip.appendChild(dot);
+            }
+
+            chip.append(label);
+
+            const countBadge = document.createElement("span");
+            countBadge.className = "er_annotation_filter_count";
+            countBadge.textContent = count;
+            chip.appendChild(countBadge);
+
+            return chip;
+        }
+
+        /** Black or white, whichever reads better on a #rgb / #rrggbb background. */
+        function readableTextColor(hex) {
+            let value = String(hex || "").replace("#", "");
+            if (value.length === 3) value = value.split("").map(c => c + c).join("");
+
+            const [r, g, b] = [0, 2, 4].map(i => parseInt(value.slice(i, i + 2), 16));
+            if ([r, g, b].some(Number.isNaN)) return "#fff";
+
+            return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.6 ? "#1d2327" : "#fff";
+        }
+
+        function getNumberTag(data) {
+            return document.querySelector(`.er_annotation_number_tag[data-annotation-id="${CSS.escape(data.id)}"]`);
+        }
+
+        function setNumberTagVisible(data, visible) {
+            const tag = getNumberTag(data);
+            if (tag) tag.style.display = visible ? "" : "none";
         }
 
         let listAnnotationsIDs = [];
@@ -482,44 +687,44 @@ document.addEventListener("DOMContentLoaded", () => {
             }
             const listAnnotation = document.createElement("div");
             listAnnotation.classList.add("er_annotation_list_item");
+            listAnnotation.dataset.annotationId = data.id;
+            listAnnotation.classList.toggle("er_annotation_list_item_hidden", targetHidden.get(data.id) === true);
             listAnnotation.innerHTML = `
                 <a href="#anchor-${data.id}" class="er_annotation_list_item_link">
                     <div class="er_annotation_list_item_number er_annotation_number" style="background-color: ${departmentColors[data.department]}">
                         ${listNumber}
                     </div>
                     <div class="er_annotation_list_item_text">
+                        <span class="er_annotation_list_item_hidden_badge">Hidden element</span>
                         <p class="er_annotation_list_item_review"></p>
+                        <p class="er_annotation_list_item_location"></p>
                         <p class="er_annotation_list_item_date">${data.dateCreated}</p>
                         <p class="er_annotation_list_item_date">${data.resolution}</p>
+                        ${data.effortMinutes ? `<p class="er_annotation_list_item_date">Effort: ${formatEffort(data.effortMinutes)}</p>` : ""}
                     </div>
-                    <img class="er_annotation_list_item_close" src="${easyReviewData.trash_svg}" alt="close icon">
+                    <div class="er_annotation_list_item_actions">
+                        <img class="er_annotation_list_item_complete" src="${easyReviewData.check_svg}" alt="complete icon" title="Mark complete">
+                        <img class="er_annotation_list_item_close" src="${easyReviewData.trash_svg}" alt="delete icon" title="Delete">
+                    </div>
                 </a>
             `;
 
             // Filled in with DOM nodes, not innerHTML, so note text can't inject HTML.
             renderTextWithLinks(listAnnotation.querySelector(".er_annotation_list_item_review"), data.text);
+            listAnnotation.querySelector(".er_annotation_list_item_location").textContent = getAnnotationLocation(data);
 
             listAnnotationsIDs.push(data.id);
+
+            listAnnotation.querySelector(".er_annotation_list_item_complete").addEventListener("click", async (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                await completeAnnotation(data);
+            });
 
             listAnnotation.querySelector(".er_annotation_list_item_close").addEventListener("click", async (e) => {
                 e.preventDefault();
                 e.stopPropagation();
-
-                const target = getAnnotationTarget(data);
-                const annotation = document.getElementById(data.id);
-                const anchor = document.getElementById("anchor-" + data.id);
-
-                annotations = annotations.filter(item => item.id !== data.id);
-
-                target?.style.setProperty("outline", "none");
-                target?.querySelector(".er_annotation_number_tag")?.remove();
-
-                annotation?.remove();
-                anchor?.remove();
-
-                buildAnnotationList();
-
-                await deleteAnnotation(data.id);
+                await deleteAnnotation(data);
             });
 
             annotationListItems?.appendChild(listAnnotation);
@@ -556,6 +761,7 @@ document.addEventListener("DOMContentLoaded", () => {
                         <option value="development" ${oldAnnotation.department === "development" ? "selected" : ""}>Development</option>
                         <option value="general" ${oldAnnotation.department === "general" ? "selected" : ""}>General</option>
                     </select>
+                    ${effortFieldHtml(oldAnnotation.effortMinutes)}
                     <button type="submit">Save</button>
                 </form>
             `;
@@ -565,13 +771,18 @@ document.addEventListener("DOMContentLoaded", () => {
             form.addEventListener("submit", async (e) => {
                 e.preventDefault();
 
+                const effortMinutes = readEffortField(form);
+                if (effortMinutes === null) return;
+
                 const updatedAnnotation = {
                     // Keep the same id so the server updates the existing Wrike task.
                     id: oldAnnotation.id,
                     text: form.review.value,
                     department: form.department.value,
+                    effortMinutes,
                     selector: oldAnnotation.selector,
                     fallbackSelector : oldAnnotation.fallbackSelector,
+                    location: oldAnnotation.location,
                     offsetXPercent: oldAnnotation.offsetXPercent,
                     offsetYPercent: oldAnnotation.offsetYPercent,
                     pageX: oldAnnotation.pageX,
@@ -582,6 +793,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 annotations = annotations.filter(item => item.id !== oldAnnotation.id);
                 annotations.push(updatedAnnotation);
+                showDepartment(updatedAnnotation.department);
 
                 editingAnnotationIds.delete(oldAnnotation.id);
 
@@ -589,7 +801,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 document.getElementById(oldAnnotation.id)?.remove();
                 document.getElementById("anchor-" + oldAnnotation.id)?.remove();
-                target?.querySelector(".er_annotation_number_tag")?.remove();
+                getNumberTag(oldAnnotation)?.remove();
 
                 renderAnnotationAnchor(updatedAnnotation);
                 renderAnnotation(updatedAnnotation);
@@ -610,6 +822,75 @@ document.addEventListener("DOMContentLoaded", () => {
             });
 
             return wrapper;
+        }
+
+        /** Optional effort box for the add and edit forms. */
+        function effortFieldHtml(minutes) {
+            const value = minutes ? formatEffort(minutes) : "";
+            return `
+                <label class="er_review_form_effort">
+                    Effort
+                    <input type="text" name="effort" placeholder="Optional, e.g. 10m, 1h 30m, 1.5" value="${value}">
+                </label>
+            `;
+        }
+
+        /**
+         * Read the form's effort box. Returns whole minutes, "" if blank,
+         * or null (after showing a message on the box) if it can't be read.
+         */
+        function readEffortField(form) {
+            const input = form.effort;
+            const minutes = parseEffort(input.value);
+
+            input.setCustomValidity(
+                minutes === null ? "Enter an effort like 10m, 1h 30m, 1:30 or 1.5 (hours)." : ""
+            );
+
+            if (minutes === null) {
+                input.reportValidity();
+                input.addEventListener("input", () => input.setCustomValidity(""), { once: true });
+            }
+
+            return minutes;
+        }
+
+        /**
+         * Effort text to whole minutes, rounded to the nearest minute.
+         * Accepts "10m", "10 min", "1h 30m", "1h30m", "1:30", "2 hours",
+         * or a plain number of hours ("1.5", ".25").
+         * Returns "" for blank, or null if it can't be read.
+         */
+        function parseEffort(value) {
+            const text = String(value ?? "").trim().toLowerCase();
+            if (text === "") return "";
+
+            let minutes = null;
+            const clock = text.match(/^(\d+):([0-5]?\d)$/);
+            const units = /(\d*\.?\d+)\s*(hours|hour|hrs|hr|h|minutes|minute|mins|min|m)/g;
+
+            if (clock) {
+                minutes = Number(clock[1]) * 60 + Number(clock[2]);
+            } else if (/^\d*\.?\d+$/.test(text)) {
+                minutes = parseFloat(text) * 60;
+            } else if (text.replace(units, "").trim() === "") {
+                minutes = 0;
+                for (const [, amount, unit] of text.matchAll(units)) {
+                    minutes += parseFloat(amount) * (unit.startsWith("h") ? 60 : 1);
+                }
+            }
+
+            if (minutes === null) return null;
+
+            minutes = Math.round(minutes);
+            return minutes > 0 ? minutes : null;
+        }
+
+        /** 90 -> "1h 30m", 10 -> "10m", 120 -> "2h". */
+        function formatEffort(minutes) {
+            const hours = Math.floor(minutes / 60);
+            const mins = minutes % 60;
+            return [hours ? `${hours}h` : "", mins ? `${mins}m` : ""].filter(Boolean).join(" ");
         }
 
         /**
@@ -665,10 +946,38 @@ document.addEventListener("DOMContentLoaded", () => {
             });
         }
 
-        async function deleteAnnotation(id) {
-            await sendAnnotationRequest("delete_annotation", "Annotation not deleted", {
-                annotation_id: id
+        /** Mark the annotation's Wrike task complete and take the annotation off the page. */
+        async function completeAnnotation(data) {
+            removeAnnotationFromPage(data);
+            await sendAnnotationRequest("complete_annotation", "Annotation not completed", {
+                annotation_id: data.id
             });
+        }
+
+        /** Delete the annotation and its Wrike task, after asking. */
+        async function deleteAnnotation(data) {
+            const message = "Delete this annotation? Its Wrike task will be deleted too. "
+                + "Use the checkmark instead to mark it complete.";
+            if (!window.confirm(message)) return;
+
+            removeAnnotationFromPage(data);
+            await sendAnnotationRequest("delete_annotation", "Annotation not deleted", {
+                annotation_id: data.id
+            });
+        }
+
+        function removeAnnotationFromPage(data) {
+            const target = getAnnotationTarget(data);
+
+            annotations = annotations.filter(item => item.id !== data.id);
+
+            target?.style.setProperty("outline", "none");
+            getNumberTag(data)?.remove();
+
+            document.getElementById(data.id)?.remove();
+            document.getElementById("anchor-" + data.id)?.remove();
+
+            buildAnnotationList();
         }
 
         /**
@@ -776,6 +1085,206 @@ document.addEventListener("DOMContentLoaded", () => {
         function getAnnotationTarget(data) {
             return document.querySelector(data.selector) ||
                 document.querySelector(data.fallbackSelector);
+        }
+
+        /** Record whether an annotation's element is hidden, and mark its card and list item. */
+        function setTargetHidden(annotation, data, hidden) {
+            targetHidden.set(data.id, hidden);
+            annotation.classList.toggle("er_annotation_target_hidden", hidden);
+
+            annotationListItems
+                ?.querySelector(`.er_annotation_list_item[data-annotation-id="${CSS.escape(data.id)}"]`)
+                ?.classList.toggle("er_annotation_list_item_hidden", hidden);
+        }
+
+        /**
+         * The part of an element that's actually visible, in viewport coordinates,
+         * or null if none is: hidden or see-through (it or a parent), zero size,
+         * clipped away by an overflow:hidden parent (closed menus, off-screen
+         * carousel slides), or off the side of the page.
+         */
+        function getVisibleBox(el) {
+            if (!el || !el.isConnected) return null;
+
+            if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+                return null;
+            }
+
+            let { left, top, right, bottom } = el.getBoundingClientRect();
+            if (right - left < 1 || bottom - top < 1) return null;
+
+            // Once an element is position:fixed, its parents' overflow no longer clips it.
+            let canBeClipped = true;
+
+            for (let node = el; node && node !== document.documentElement; node = node.parentElement) {
+                const style = getComputedStyle(node);
+
+                if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+                    return null;
+                }
+
+                if (node !== el && canBeClipped) {
+                    const clipsX = /hidden|clip/.test(style.overflowX);
+                    const clipsY = /hidden|clip/.test(style.overflowY);
+
+                    if (clipsX || clipsY) {
+                        const clip = node.getBoundingClientRect();
+
+                        if (clipsX) {
+                            left = Math.max(left, clip.left);
+                            right = Math.min(right, clip.right);
+                        }
+                        if (clipsY) {
+                            top = Math.max(top, clip.top);
+                            bottom = Math.min(bottom, clip.bottom);
+                        }
+                        if (right - left < 1 || bottom - top < 1) return null;
+                    }
+                }
+
+                if (style.position === "fixed") canBeClipped = false;
+            }
+
+            // Off the left or right edge of the page, e.g. a slide parked to the side.
+            left = Math.max(left, -window.scrollX);
+            right = Math.min(right, document.documentElement.scrollWidth - window.scrollX);
+            if (right - left < 1) return null;
+
+            return { left, top, right, bottom };
+        }
+
+        /** The closest parent with a visible part, e.g. the menu item a dropdown hangs from. */
+        function getVisibleAncestor(el) {
+            for (let node = el.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+                const box = getVisibleBox(node);
+                if (box) return { element: node, box };
+            }
+            return null;
+        }
+
+        /** The saved location, or (for annotations made before it was saved) one worked out now. */
+        function getAnnotationLocation(data) {
+            if (data.location) return data.location;
+
+            const target = getAnnotationTarget(data);
+            return target ? describeElementLocation(target) : "";
+        }
+
+        const SLIDE_SELECTOR = [
+            ".swiper-slide", ".slick-slide", ".splide__slide", ".glide__slide", ".carousel-item",
+            ".flickity-cell", ".owl-item", ".f-carousel__slide", '[aria-roledescription="slide"]'
+        ].join(", ");
+
+        const CLONED_SLIDE_SELECTOR = [
+            ".slick-cloned", ".swiper-slide-duplicate", ".splide__slide--clone", ".glide__slide--clone", ".cloned"
+        ].join(", ");
+
+        const SUBMENU_SELECTOR = [
+            "ul.sub-menu", "ul.children", ".dropdown-menu", ".mega-menu", ".megamenu",
+            '[class*="sub-menu"]:not(li)', '[class*="submenu"]:not(li)', '[class*="mega-menu"]:not(li)',
+            "nav ul ul", '[role="menu"]'
+        ].join(", ");
+
+        /**
+         * A short, human description of where an element is, e.g.
+         *   Header › "Services" menu › "Web Design" link
+         *   Carousel slide 3 of 5 › "Learn More" button
+         */
+        function describeElementLocation(el) {
+            const context = [];
+            let region = "";
+            let seenSlide = false;
+
+            for (let node = el.parentElement; node && node !== document.body; node = node.parentElement) {
+                if (!seenSlide && node.matches(SLIDE_SELECTOR)) {
+                    context.unshift(describeSlide(node));
+                    seenSlide = true;
+                } else if (node.matches(SUBMENU_SELECTOR)) {
+                    const label = getSubmenuLabel(node);
+                    context.unshift(label ? `"${label}" menu` : "Dropdown menu");
+                } else if (node.matches('[role="dialog"], dialog, .modal, .popup')) {
+                    context.unshift("Popup");
+                } else if (node.matches('[role="tabpanel"]')) {
+                    const tab = node.id && document.querySelector(`[aria-controls="${CSS.escape(node.id)}"]`);
+                    const label = tab ? cleanLabel(tab.textContent) : "";
+                    context.unshift(label ? `"${label}" tab` : "Tab");
+                } else if (node.matches("details")) {
+                    const label = cleanLabel(node.querySelector(":scope > summary")?.textContent);
+                    context.unshift(label ? `"${label}" section` : "Collapsible section");
+                }
+
+                // Keep the outermost page region.
+                if (node.matches('header, [role="banner"]')) region = "Header";
+                else if (node.matches('footer, [role="contentinfo"]')) region = "Footer";
+                else if (node.matches('aside, [role="complementary"]')) region = "Sidebar";
+                else if (node.matches('nav, [role="navigation"]') && region === "") {
+                    region = cleanLabel(node.getAttribute("aria-label")) || "Navigation";
+                }
+            }
+
+            const parts = [region, ...context, describeElement(el)].filter(Boolean);
+            return parts.join(" › ").slice(0, 300);
+        }
+
+        function describeElement(el) {
+            const tag = el.tagName.toLowerCase();
+
+            if (tag === "img") {
+                const alt = cleanLabel(el.getAttribute("alt"));
+                return alt ? `Image "${alt}"` : "Image";
+            }
+
+            const link = el.closest("a");
+            if (link) return quoteLabel(link, "link");
+
+            const button = el.closest('button, [role="button"]');
+            if (button) return quoteLabel(button, "button");
+
+            if (/^h[1-6]$/.test(tag)) return quoteLabel(el, "heading");
+
+            const text = elementText(el);
+            return text ? `"${text}"` : `<${tag}> element`;
+        }
+
+        function quoteLabel(el, kind) {
+            const text = elementText(el);
+            return text ? `"${text}" ${kind}` : kind[0].toUpperCase() + kind.slice(1);
+        }
+
+        function elementText(el) {
+            return cleanLabel(
+                el.getAttribute("aria-label") || el.innerText || el.textContent ||
+                el.getAttribute("title") || el.querySelector("img[alt]")?.getAttribute("alt")
+            );
+        }
+
+        /** The text of the menu item a submenu opens from. */
+        function getSubmenuLabel(submenu) {
+            const owner = submenu.parentElement?.closest("li");
+            const trigger = owner
+                ? owner.querySelector(":scope > a, :scope > button, :scope > span, :scope > div > a")
+                : submenu.previousElementSibling;
+
+            return cleanLabel(trigger?.textContent);
+        }
+
+        function describeSlide(slide) {
+            // "3 / 5" style labels from Swiper, Splide and others.
+            const label = slide.getAttribute("aria-label") || "";
+            const counted = label.match(/(\d+)\s*(?:\/|of)\s*(\d+)/i);
+            if (counted) return `Carousel slide ${counted[1]} of ${counted[2]}`;
+
+            const siblings = [...slide.parentElement.children].filter(child =>
+                child.matches(SLIDE_SELECTOR) && !child.matches(CLONED_SLIDE_SELECTOR)
+            );
+            const index = siblings.indexOf(slide);
+
+            return index >= 0 ? `Carousel slide ${index + 1} of ${siblings.length}` : "Carousel slide";
+        }
+
+        function cleanLabel(text, max = 40) {
+            text = (text || "").replace(/\s+/g, " ").trim();
+            return text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
         }
 
         function getElementSelector(el) {

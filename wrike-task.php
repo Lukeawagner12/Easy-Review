@@ -94,12 +94,45 @@ function er_wrike_create_task_for_annotation(array $annotation, string $page_url
         return null;
     }
 
+    $extra = [];
+    if (!empty($annotation['effortMinutes'])) {
+        $extra['effortAllocation'] = er_wrike_effort_allocation($annotation['effortMinutes']);
+    }
+
     return er_wrike_create_task_from_comment(
         er_wrike_annotation_description($annotation, $page_url),
         $target['folder_id'],
         $target['assignee_id'],
-        er_wrike_annotation_title($annotation)
+        er_wrike_annotation_title($annotation),
+        $extra
     );
+}
+
+/**
+ * Wrike's effortAllocation parameter (total effort in minutes),
+ * or mode "None" to clear it.
+ *
+ * @param int|string $minutes Effort in minutes, or '' for none.
+ */
+function er_wrike_effort_allocation($minutes): string
+{
+    if (empty($minutes)) {
+        return wp_json_encode(['mode' => 'None']);
+    }
+
+    return wp_json_encode([
+        'mode'        => 'Basic',
+        'totalEffort' => (int) $minutes,
+    ]);
+}
+
+/** 90 -> "1h 30m", 10 -> "10m", 120 -> "2h". Matches formatEffort() in the JS. */
+function er_wrike_format_effort(int $minutes): string
+{
+    $hours = intdiv($minutes, 60);
+    $mins  = $minutes % 60;
+
+    return trim(($hours ? "{$hours}h " : '') . ($mins ? "{$mins}m" : ''));
 }
 
 /**
@@ -109,16 +142,24 @@ function er_wrike_create_task_for_annotation(array $annotation, string $page_url
  *
  * @param array  $annotation Sanitized annotation with a non-empty wrikeTaskId.
  *                           wrikeAssigneeId is who the task is assigned to now.
- * @param string $page_url   The page the annotation was left on.
+ * @param string       $page_url        The page the annotation was left on.
+ * @param int|string   $previous_effort The effort before this edit, in minutes.
  *
  * @return array|WP_Error The updated task, or an error.
  */
-function er_wrike_update_task_for_annotation(array $annotation, string $page_url)
+function er_wrike_update_task_for_annotation(array $annotation, string $page_url, $previous_effort = '')
 {
     $params = [
         'title'       => er_wrike_annotation_title($annotation),
         'description' => er_wrike_description_html(er_wrike_annotation_description($annotation, $page_url)),
     ];
+
+    // Only send effort when it changed, so an effort set directly in Wrike
+    // isn't wiped by an unrelated text edit.
+    $effort = $annotation['effortMinutes'] ?? '';
+    if ((string) $effort !== (string) $previous_effort) {
+        $params['effortAllocation'] = er_wrike_effort_allocation($effort);
+    }
 
     // If the new department has no assignee set, leave the task with whoever has it.
     $target  = er_wrike_target_for_department($annotation['department']);
@@ -160,6 +201,23 @@ function er_wrike_complete_task(string $task_id)
 }
 
 /**
+ * Delete a Wrike task. Wrike moves it to the Recycle Bin, where it can
+ * still be restored.
+ *
+ * @return array|WP_Error The deleted task, or an error.
+ */
+function er_wrike_delete_task(string $task_id)
+{
+    $data = er_wrike_request('DELETE', '/tasks/' . rawurlencode($task_id));
+
+    if (is_wp_error($data)) {
+        return $data;
+    }
+
+    return $data[0] ?? new WP_Error('wrike_api', 'Wrike returned no task.');
+}
+
+/**
  * Plain text to Wrike description HTML: escape it first, then make URLs
  * clickable and keep line breaks.
  */
@@ -186,7 +244,9 @@ function er_wrike_annotation_description(array $annotation, string $page_url): s
 {
     return $annotation['text'] . "\n\n"
         . 'Page: ' . $page_url . "\n"
+        . (!empty($annotation['location']) ? 'Location: ' . $annotation['location'] . "\n" : '')
         . 'Department: ' . ucfirst($annotation['department']) . "\n"
+        . (!empty($annotation['effortMinutes']) ? 'Effort: ' . er_wrike_format_effort((int) $annotation['effortMinutes']) . "\n" : '')
         . 'Screen size: ' . $annotation['resolution'] . "\n"
         . 'Left on: ' . $annotation['dateCreated'];
 }
@@ -239,6 +299,7 @@ function er_wrike_request(string $method, string $path, array $params = [])
  * @param string $folder_id   API ID of the folder or project.
  * @param string $assignee_id API ID of the Wrike user.
  * @param string $title       Optional; built from the comment if empty.
+ * @param array  $extra       Optional extra Wrike task parameters (e.g. effortAllocation).
  *
  * @return array|WP_Error The new task (includes "id" and "permalink"), or an error.
  */
@@ -246,7 +307,8 @@ function er_wrike_create_task_from_comment(
     string $comment,
     string $folder_id,
     string $assignee_id,
-    string $title = ''
+    string $title = '',
+    array $extra = []
 ) {
     $comment = trim($comment);
     if ($comment === '') {
@@ -257,12 +319,12 @@ function er_wrike_create_task_from_comment(
         $title = 'New comment: ' . wp_trim_words($comment, 8, '...');
     }
 
-    $data = er_wrike_request('POST', '/folders/' . rawurlencode($folder_id) . '/tasks', [
+    $data = er_wrike_request('POST', '/folders/' . rawurlencode($folder_id) . '/tasks', array_merge($extra, [
         'title'        => $title,
         'description'  => er_wrike_description_html($comment),
         // Array parameters are sent as JSON text.
         'responsibles' => wp_json_encode([$assignee_id]),
-    ]);
+    ]));
 
     if (is_wp_error($data)) {
         return $data;

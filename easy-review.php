@@ -74,6 +74,7 @@ wp_enqueue_style(
             'maximize_svg' => plugins_url('/images/maximize-copy-svgrepo-com.svg', __FILE__),
             'minimize_svg' => plugins_url('/images/minimize-svgrepo-com.svg', __FILE__),
             'trash_svg' => plugins_url('/images/trash-svgrepo-com.svg', __FILE__),
+            'check_svg' => plugins_url('/images/check-svgrepo-com.svg', __FILE__),
         ]
     );
 }
@@ -163,6 +164,8 @@ function easy_review_annotation_from_request() {
         'department' => isset($annotation['department']) ? sanitize_text_field($annotation['department']) : '',
         'selector' => isset($annotation['selector']) ? sanitize_text_field($annotation['selector']) : '',
         'fallbackSelector' => isset($annotation['fallbackSelector']) ? sanitize_text_field($annotation['fallbackSelector']) : '',
+        // Where the element is, e.g. 'Header › "Services" menu › "Web Design" link'.
+        'location' => isset($annotation['location']) ? mb_substr(sanitize_text_field($annotation['location']), 0, 300) : '',
         'offsetX'    => isset($annotation['offsetX']) ? floatval($annotation['offsetX']) : 0,
         'offsetY'    => isset($annotation['offsetY']) ? floatval($annotation['offsetY']) : 0,
         'offsetXPercent' => isset($annotation['offsetXPercent']) ? floatval($annotation['offsetXPercent']) : 0,
@@ -171,6 +174,10 @@ function easy_review_annotation_from_request() {
         'pageY' => isset($annotation['pageY']) ? intval($annotation['pageY']) : 0,
         'dateCreated' => isset($annotation['dateCreated']) ? sanitize_text_field($annotation['dateCreated']) : '',
         'resolution' => isset($annotation['resolution']) ? sanitize_text_field($annotation['resolution']) : '',
+        // Optional effort in whole minutes (up to 1000 hours), or '' when not set.
+        'effortMinutes' => isset($annotation['effortMinutes']) && is_numeric($annotation['effortMinutes']) && $annotation['effortMinutes'] >= 1
+            ? min((int) round($annotation['effortMinutes']), 60000)
+            : '',
     ];
 }
 
@@ -240,7 +247,7 @@ function easy_review_update_annotation() {
     $wrike_error = '';
 
     if ($annotation['wrikeTaskId'] !== '') {
-        $wrike_task = er_wrike_update_task_for_annotation($annotation, $page_url);
+        $wrike_task = er_wrike_update_task_for_annotation($annotation, $page_url, $stored['effortMinutes'] ?? '');
     } else {
         // No task yet, e.g. the department was changed to one that creates tasks.
         $wrike_task = er_wrike_create_task_for_annotation($annotation, $page_url);
@@ -262,9 +269,27 @@ function easy_review_update_annotation() {
     ]);
 }
 
+add_action('wp_ajax_complete_annotation', 'easy_review_complete_annotation');
 add_action('wp_ajax_delete_annotation', 'easy_review_delete_annotation');
 
+/** Remove the annotation and mark its Wrike task complete. */
+function easy_review_complete_annotation() {
+    easy_review_remove_annotation('er_wrike_complete_task', 'completed');
+}
+
+/** Remove the annotation and delete its Wrike task. */
 function easy_review_delete_annotation() {
+    easy_review_remove_annotation('er_wrike_delete_task', 'deleted');
+}
+
+/**
+ * Remove an annotation from storage and run $wrike_action on its Wrike task.
+ * A Wrike failure is reported back but doesn't stop the removal.
+ *
+ * @param callable $wrike_action Takes a Wrike task id, returns array|WP_Error.
+ * @param string   $verb         For the error log, e.g. "completed".
+ */
+function easy_review_remove_annotation(callable $wrike_action, string $verb) {
     $storage_key = easy_review_verify_request();
 
     $annotation_id = isset($_POST['annotation_id'])
@@ -281,15 +306,13 @@ function easy_review_delete_annotation() {
         $annotations = [];
     }
 
-    // Complete the Wrike task of each annotation being removed.
-    // A Wrike failure is reported back but doesn't stop the delete.
     $wrike_error = '';
     foreach ($annotations as $annotation) {
         if (($annotation['id'] ?? '') === $annotation_id && !empty($annotation['wrikeTaskId'])) {
-            $result = er_wrike_complete_task($annotation['wrikeTaskId']);
+            $result = $wrike_action($annotation['wrikeTaskId']);
             if (is_wp_error($result)) {
                 $wrike_error = $result->get_error_message();
-                error_log('Easy Review: Wrike task not completed: ' . $wrike_error);
+                error_log("Easy Review: Wrike task not {$verb}: " . $wrike_error);
             }
         }
     }

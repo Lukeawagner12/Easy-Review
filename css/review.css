@@ -55,16 +55,16 @@
 .er_review_form button:hover {
     background-image: linear-gradient(180deg, #FA8A00 0%, #FA8A00 100%);
 }
+/* Lives in .er_annotation_layer (above all page content); positioned by JS. */
 .er_annotation_number_tag {
     all: initial;
     position: absolute;
-    z-index: 2;
+    z-index: 1; /* under the cards, which share the layer */
     background-color: rgba(0, 0, 0, .5);
     color: white;
     padding: 6px;
     box-shadow: 0 0 5px rgba(0, 0, 0, .5);
-    top: -31px;
-    left: -1px;
+    pointer-events: none; /* clicks go through to the element underneath */
 }
 .er_annotation {
     all: initial;
@@ -111,6 +111,7 @@
     padding: 0;
 }
 .er_annotation_close,
+.er_annotation_complete,
 .er_annotation_edit,
 .er_annotation_minimize,
 .er_annotation_date {
@@ -128,6 +129,7 @@
 .er_annotation_edit_icon,
 .er_annotation_minimize_icon,
 .er_annotation_close_icon,
+.er_annotation_complete_icon,
 .er_annotation_plus_icon {
     width: 14px;
     height: 14px;
@@ -234,12 +236,18 @@
     text-decoration: none !important;
     padding: 12px;
 }
-.er_annotation_list_item_close {
+.er_annotation_list_item_actions {
     position: absolute;
     right: 0;
     top: 0;
+    display: flex;
+    gap: 6px;
+}
+.er_annotation_list_item_complete,
+.er_annotation_list_item_close {
     width: 16px;
     height: 16px;
+    cursor: pointer;
 }
 .er_annotation_list_item_text {
     display: flex;
@@ -315,4 +323,150 @@
     color: #2271b1;
     text-decoration: underline;
     word-break: break-all;
+}
+
+/* Effort field */
+.er_review_form_effort {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: sans-serif;
+    font-size: 13px;
+    color: #000;
+}
+
+.er_review_form_effort input {
+    width: 190px;
+}
+
+/* Annotations whose element is hidden (closed menu, off-screen slide...) */
+.er_annotation_hidden_note {
+    display: none;
+    margin-bottom: 6px;
+    font-family: sans-serif;
+    font-size: 11px;
+    font-style: italic;
+    line-height: 1.3;
+    color: #50575e;
+    max-width: 300px;
+}
+
+.er_annotation_target_hidden {
+    border-style: dashed !important;
+}
+
+.er_annotation_target_hidden .er_annotation_hidden_note {
+    display: block;
+}
+
+.er_annotation_minimized .er_annotation_hidden_note {
+    display: none;
+}
+
+.er_annotation_list_item_text .er_annotation_list_item_location {
+    margin: 4px 0 0;
+    color: #50575e;
+    font-size: 11px;
+    line-height: 1.3;
+}
+
+.er_annotation_list_item_text .er_annotation_list_item_location:empty {
+    display: none;
+}
+
+.er_annotation_list_item_hidden_badge {
+    display: none;
+    margin-bottom: 4px;
+    padding: 1px 6px;
+    border: 1px dashed #50575e;
+    border-radius: 90px;
+    color: #50575e;
+    font-size: 10px;
+}
+
+.er_annotation_list_item_hidden .er_annotation_list_item_hidden_badge {
+    display: inline-block;
+}
+
+/*
+ * Department filter above the annotation list.
+ * Every rule resets theme styles (all: initial) and uses !important so the
+ * chips look the same whatever the theme does to buttons.
+ */
+.er_annotation_list .er_annotation_filter {
+    all: initial !important;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 4px !important;
+    padding: 0 8px 8px !important;
+    border-bottom: 1px solid lightgray !important;
+}
+
+.er_annotation_list .er_annotation_filter .er_annotation_filter_chip {
+    all: initial !important;
+    box-sizing: border-box !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 4px !important;
+    margin: 0 !important;
+    padding: 1px 7px !important;
+    border: 1px solid var(--er-chip-color, #1d2327) !important;
+    border-radius: 999px !important;
+    background: #fff !important;
+    color: #1d2327 !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+    font-size: 11px !important;
+    font-weight: 500 !important;
+    line-height: 16px !important;
+    white-space: nowrap !important;
+    cursor: pointer !important;
+}
+
+.er_annotation_list .er_annotation_filter .er_annotation_filter_chip:hover {
+    box-shadow: inset 0 0 0 1px var(--er-chip-color, #1d2327) !important;
+}
+
+.er_annotation_list .er_annotation_filter .er_annotation_filter_chip:focus-visible {
+    outline: 2px solid var(--er-chip-color, #1d2327) !important;
+    outline-offset: 1px !important;
+}
+
+.er_annotation_list .er_annotation_filter .er_annotation_filter_chip[aria-pressed="true"] {
+    background: var(--er-chip-color, #1d2327) !important;
+    color: var(--er-chip-text, #fff) !important;
+}
+
+.er_annotation_list .er_annotation_filter .er_annotation_filter_dot {
+    all: initial !important;
+    display: inline-block !important;
+    width: 6px !important;
+    height: 6px !important;
+    border-radius: 50% !important;
+    background: var(--er-chip-color, #1d2327) !important;
+}
+
+.er_annotation_list .er_annotation_filter [aria-pressed="true"] .er_annotation_filter_dot {
+    background: var(--er-chip-text, #fff) !important;
+}
+
+.er_annotation_list .er_annotation_filter .er_annotation_filter_count {
+    all: initial !important;
+    font: inherit !important;
+    color: inherit !important;
+    opacity: .65 !important;
+}
+
+.er_annotation_list_empty {
+    padding: 12px 4px;
+    color: #50575e;
+    font-family: sans-serif;
+    font-size: 12px;
+}
+
+.er_annotation_list .er_annotation_list_empty button {
+    all: initial !important;
+    color: #2271b1 !important;
+    font: inherit !important;
+    text-decoration: underline !important;
+    cursor: pointer !important;
 }
