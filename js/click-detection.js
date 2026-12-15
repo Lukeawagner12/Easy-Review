@@ -55,8 +55,6 @@ document.addEventListener("DOMContentLoaded", () => {
         }, 100);
     });
 
-    // Whether each annotation's number tag is on screen (from the IntersectionObserver).
-    const tagInView = new Map();
     // Whether each annotation's element is currently hidden (closed menu, off-screen slide...).
     const targetHidden = new Map();
 
@@ -336,19 +334,6 @@ document.addEventListener("DOMContentLoaded", () => {
             // positionAnnotation() places it over the element's top-left corner.
             getAnnotationLayer().appendChild(elementAnnotationNumberTag);
 
-            // Listen for when annotation tag number is visible and then show annotation
-            // positionAnnotation() uses this to show or hide the card.
-            const observer = new IntersectionObserver((entries) => {
-                entries.forEach(entry => {
-                    tagInView.set(data.id, entry.isIntersecting);
-                    syncAnnotations();
-                });
-            }, {
-                threshold: 0.1
-            });
-
-            observer.observe(elementAnnotationNumberTag);
-
             const annotation = document.createElement("div");
             annotation.className = "er_annotation";
             annotation.id = data.id;
@@ -485,7 +470,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
             target.style.outline = `solid 1px ${departmentColors[data.department]}`;
 
-            const hidden = getVisibleBox(target) === null;
+            const visibleBox = getVisibleBox(target);
+            const hidden = visibleBox === null;
             setTargetHidden(annotation, data, hidden);
 
             // Hidden elements have no tag; their card says where they are instead.
@@ -495,9 +481,6 @@ document.addEventListener("DOMContentLoaded", () => {
             let top;
 
             if (!hidden) {
-                // Visible element: show the card only while its number tag is on screen.
-                annotation.style.display = tagInView.get(data.id) === false ? "none" : "block";
-
                 const rect = target.getBoundingClientRect();
 
                 // Number tag just above the element's top-left corner.
@@ -513,6 +496,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 left = window.scrollX + rect.left + x;
                 top = window.scrollY + rect.bottom;
+
+                // Show the card while any part of the element, or the card itself
+                // (which sits just below the element), is in the window. Checking the
+                // whole element keeps cards on elements taller than the window visible.
+                const cardTop = rect.bottom;
+                const cardBottom = cardTop + annotation.offsetHeight;
+                const elementOnScreen = visibleBox.bottom > 0 && visibleBox.top < window.innerHeight
+                    && visibleBox.right > 0 && visibleBox.left < window.innerWidth;
+                const cardOnScreen = cardBottom > 0 && cardTop < window.innerHeight;
+
+                annotation.style.display = elementOnScreen || cardOnScreen ? "block" : "none";
             } else {
                 // Hidden element: always show the card, on the nearest visible parent,
                 // stacked below any other cards already placed there.
@@ -1100,8 +1094,8 @@ document.addEventListener("DOMContentLoaded", () => {
         /**
          * The part of an element that's actually visible, in viewport coordinates,
          * or null if none is: hidden or see-through (it or a parent), zero size,
-         * clipped away by an overflow:hidden parent (closed menus, off-screen
-         * carousel slides), or off the side of the page.
+         * clipped away by a parent's overflow (closed menus, off-screen carousel
+         * slides, scrolled out of a scrolling box), or off the side of the page.
          */
         function getVisibleBox(el) {
             if (!el || !el.isConnected) return null;
@@ -1123,9 +1117,12 @@ document.addEventListener("DOMContentLoaded", () => {
                     return null;
                 }
 
-                if (node !== el && canBeClipped) {
-                    const clipsX = /hidden|clip/.test(style.overflowX);
-                    const clipsY = /hidden|clip/.test(style.overflowY);
+                // Any parent that doesn't show overflow clips it: overflow:hidden (closed
+                // menus, sliders) and scrolling boxes (scrolled out of view). <body> is
+                // skipped because its overflow usually applies to the window itself.
+                if (node !== el && node !== document.body && canBeClipped) {
+                    const clipsX = style.overflowX !== "visible";
+                    const clipsY = style.overflowY !== "visible";
 
                     if (clipsX || clipsY) {
                         const clip = node.getBoundingClientRect();
