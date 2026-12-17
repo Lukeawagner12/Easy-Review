@@ -2,15 +2,43 @@
 /*
 Plugin Name: Easy Review
 Description: Easily review a page build with comments and markup.
-Version: 0.1
+Version: 1.0.0
+Requires at least: 5.8
+Requires PHP: 7.0
 Author: Luke Wagner
 Author URI: https://lukeawagner.com
 License: GPL2
+Update URI: https://github.com/Lukeawagner12/Easy-Review
 */
 
 if (!defined('ABSPATH')) {
     exit;
 }
+
+/*
+ * Updates come from GitHub releases instead of WordPress.org.
+ * To ship an update: raise "Version" above, commit, push, then publish a
+ * GitHub release tagged with the same version (e.g. v1.0.1). The release
+ * workflow in .github/workflows attaches easy-review.zip, and sites see the
+ * update on their Plugins page within about 12 hours.
+ *
+ * "Update URI" stops WordPress.org from offering a different plugin that
+ * happens to share the easy-review name as an "update" to this one.
+ */
+require_once plugin_dir_path(__FILE__) . 'vendor/plugin-update-checker/plugin-update-checker.php';
+
+$easy_review_update_checker = \YahnisElsts\PluginUpdateChecker\v5\PucFactory::buildUpdateChecker(
+    'https://github.com/Lukeawagner12/Easy-Review/',
+    __FILE__,
+    'easy-review'
+);
+$easy_review_update_checker->setBranch('main');
+// Only offer releases that have the clean zip built by the release workflow.
+// If that workflow fails, sites see no update rather than GitHub's raw source archive.
+$easy_review_update_checker->getVcsApi()->enableReleaseAssets(
+    '/^easy-review\.zip$/',
+    \YahnisElsts\PluginUpdateChecker\v5p7\Vcs\Api::REQUIRE_RELEASE_ASSETS
+);
 
 function easy_review_scripts() {
     if (is_admin()) {
