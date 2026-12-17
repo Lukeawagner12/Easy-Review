@@ -2,7 +2,7 @@
 /*
 Plugin Name: Easy Review
 Description: Easily review a page build with comments and markup.
-Version: 1.0.0
+Version: 1.0.1
 Requires at least: 5.8
 Requires PHP: 7.0
 Author: Luke Wagner
